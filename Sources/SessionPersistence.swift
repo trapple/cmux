@@ -397,11 +397,6 @@ enum SessionPersistenceStore {
         return try encoder.encode(snapshot)
     }
 
-    static func removeSnapshot(fileURL: URL? = nil) {
-        guard let fileURL = fileURL ?? defaultSnapshotFileURL() else { return }
-        try? FileManager.default.removeItem(at: fileURL)
-    }
-
     static func loadReopenSessionSnapshot(
         fileURL: URL? = nil,
         bundleIdentifier: String? = Bundle.main.bundleIdentifier,

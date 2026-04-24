@@ -1362,7 +1362,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         isTerminatingApp = true
         _ = saveSessionSnapshot(
             includeScrollback: true,
-            removeWhenEmpty: false,
             source: .terminate
         )
 
@@ -1417,7 +1416,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         isTerminatingApp = true
         _ = saveSessionSnapshot(
             includeScrollback: true,
-            removeWhenEmpty: false,
             source: .terminate
         )
         stopSessionAutosaveTimer()
@@ -1441,7 +1439,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         isTerminatingApp = true
         _ = saveSessionSnapshot(
             includeScrollback: true,
-            removeWhenEmpty: false,
             source: .sparkleRelaunch
         )
     }
@@ -2879,7 +2876,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 self.isTerminatingApp = true
                 _ = self.saveSessionSnapshot(
                     includeScrollback: true,
-                    removeWhenEmpty: false,
                     source: .terminate
                 )
             }
@@ -2896,7 +2892,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 if self.isTerminatingApp {
                     _ = self.saveSessionSnapshot(
                         includeScrollback: true,
-                        removeWhenEmpty: false,
                         source: .terminate
                     )
                 } else {
@@ -2996,7 +2991,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     @discardableResult
     private func saveSessionSnapshot(
         includeScrollback: Bool,
-        removeWhenEmpty: Bool = false,
         restorableAgentIndex: RestorableAgentSessionIndex? = nil,
         source: SessionSnapshotSaveSource
     ) -> Bool {
@@ -3021,7 +3015,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             CmuxTypingTiming.logDuration(
                 path: "session.saveSnapshot",
                 startedAt: timingStart,
-                extra: "includeScrollback=\(includeScrollback ? 1 : 0) removeWhenEmpty=\(removeWhenEmpty ? 1 : 0) sync=\(writeSynchronously ? 1 : 0) source=\(source)"
+                extra: "includeScrollback=\(includeScrollback ? 1 : 0) sync=\(writeSynchronously ? 1 : 0) source=\(source)"
             )
         }
 #endif
@@ -3034,7 +3028,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 nil,
                 currentWorkspaceCount: 0,
                 includeScrollback: includeScrollback,
-                removeWhenEmpty: removeWhenEmpty,
                 persistedGeometryData: nil,
                 synchronously: writeSynchronously,
                 source: source
@@ -3056,7 +3049,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             snapshot,
             currentWorkspaceCount: Self.workspaceCount(in: snapshot),
             includeScrollback: includeScrollback,
-            removeWhenEmpty: false,
             persistedGeometryData: persistedGeometryData,
             synchronously: writeSynchronously,
             source: source
@@ -3064,12 +3056,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     nonisolated static func shouldPersistSnapshotOnWindowUnregister(isTerminatingApp: Bool) -> Bool {
-        !isTerminatingApp
-    }
-
-    nonisolated static func shouldRemoveSnapshotWhenNoWindowsRemainOnWindowUnregister(
-        isTerminatingApp: Bool
-    ) -> Bool {
         !isTerminatingApp
     }
 
@@ -3290,7 +3276,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         _ snapshot: AppSessionSnapshot?,
         currentWorkspaceCount: Int,
         includeScrollback: Bool,
-        removeWhenEmpty: Bool,
         persistedGeometryData: Data?,
         synchronously: Bool,
         source: SessionSnapshotSaveSource
@@ -3317,7 +3302,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         let saved = persistSessionSnapshot(
             snapshot,
-            removeWhenEmpty: removeWhenEmpty,
             persistedGeometryData: persistedGeometryData,
             synchronously: synchronously
         )
@@ -3328,9 +3312,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 source: source,
                 workspaceCount: currentWorkspaceCount
             )
-        } else if removeWhenEmpty {
-            lastPersistedWorkspaceCount = nil
-            workspaceRemovalBudget = 0
         }
         return true
     }
@@ -3380,11 +3361,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func persistSessionSnapshot(
         _ snapshot: AppSessionSnapshot?,
-        removeWhenEmpty: Bool,
         persistedGeometryData: Data?,
         synchronously: Bool
     ) -> Bool {
-        guard snapshot != nil || removeWhenEmpty || persistedGeometryData != nil else { return false }
+        guard snapshot != nil || persistedGeometryData != nil else { return false }
 
         let capturedEpoch = sessionSaveCoordinator.currentEpoch()
         let saveCoordinator = sessionSaveCoordinator
@@ -3402,9 +3382,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             }
             if let snapshot {
                 return SessionPersistenceStore.save(snapshot)
-            } else if removeWhenEmpty {
-                SessionPersistenceStore.removeSnapshot()
-                return true
             }
             return true
         }
@@ -12011,7 +11988,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             }
             _ = saveSessionSnapshot(
                 includeScrollback: false,
-                removeWhenEmpty: false,
                 source: .autosave
             )
         }
