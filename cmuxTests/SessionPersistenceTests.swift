@@ -509,6 +509,86 @@ final class SessionPersistenceTests: XCTestCase {
         )
     }
 
+    func testSessionSnapshotSavePolicyRejectsPartialWorkspaceOverwrite() {
+        XCTAssertFalse(
+            AppDelegate.shouldAllowSessionSnapshotSave(
+                source: .register,
+                currentWorkspaceCount: 1,
+                lastPersistedWorkspaceCount: 3,
+                workspaceRemovalBudget: 0,
+                isTerminatingApp: false,
+                didPersistTerminalSnapshot: false,
+                currentWindowGraphIsAuthoritative: false
+            )
+        )
+        XCTAssertTrue(
+            AppDelegate.shouldAllowSessionSnapshotSave(
+                source: .autosave,
+                currentWorkspaceCount: 2,
+                lastPersistedWorkspaceCount: 3,
+                workspaceRemovalBudget: 1,
+                isTerminatingApp: false,
+                didPersistTerminalSnapshot: false,
+                currentWindowGraphIsAuthoritative: true
+            )
+        )
+        XCTAssertFalse(
+            AppDelegate.shouldAllowSessionSnapshotSave(
+                source: .autosave,
+                currentWorkspaceCount: 1,
+                lastPersistedWorkspaceCount: 3,
+                workspaceRemovalBudget: 1,
+                isTerminatingApp: false,
+                didPersistTerminalSnapshot: false,
+                currentWindowGraphIsAuthoritative: true
+            )
+        )
+        XCTAssertFalse(
+            AppDelegate.shouldAllowSessionSnapshotSave(
+                source: .resignActive,
+                currentWorkspaceCount: 1,
+                lastPersistedWorkspaceCount: 3,
+                workspaceRemovalBudget: 3,
+                isTerminatingApp: false,
+                didPersistTerminalSnapshot: false,
+                currentWindowGraphIsAuthoritative: true
+            )
+        )
+        XCTAssertFalse(
+            AppDelegate.shouldAllowSessionSnapshotSave(
+                source: .terminate,
+                currentWorkspaceCount: 1,
+                lastPersistedWorkspaceCount: 3,
+                workspaceRemovalBudget: 0,
+                isTerminatingApp: true,
+                didPersistTerminalSnapshot: false,
+                currentWindowGraphIsAuthoritative: false
+            )
+        )
+        XCTAssertFalse(
+            AppDelegate.shouldAllowSessionSnapshotSave(
+                source: .terminate,
+                currentWorkspaceCount: 1,
+                lastPersistedWorkspaceCount: 3,
+                workspaceRemovalBudget: 2,
+                isTerminatingApp: true,
+                didPersistTerminalSnapshot: true,
+                currentWindowGraphIsAuthoritative: true
+            )
+        )
+        XCTAssertTrue(
+            AppDelegate.shouldAllowSessionSnapshotSave(
+                source: .explicitUserAction,
+                currentWorkspaceCount: 1,
+                lastPersistedWorkspaceCount: 3,
+                workspaceRemovalBudget: 2,
+                isTerminatingApp: false,
+                didPersistTerminalSnapshot: false,
+                currentWindowGraphIsAuthoritative: true
+            )
+        )
+    }
+
     func testSessionSnapshotSynchronousWritePolicy() {
         XCTAssertFalse(
             AppDelegate.shouldWriteSessionSnapshotSynchronously(
@@ -1307,25 +1387,27 @@ final class SessionPersistenceTests: XCTestCase {
         return RestorableAgentSessionIndex.load(homeDirectory: home.path)
     }
 
-    private func makeSnapshot(version: Int) -> AppSessionSnapshot {
-        let workspace = SessionWorkspaceSnapshot(
-            processTitle: "Terminal",
-            customTitle: "Restored",
-            customColor: nil,
-            isPinned: true,
-            currentDirectory: "/tmp",
-            focusedPanelId: nil,
-            layout: .pane(SessionPaneLayoutSnapshot(panelIds: [], selectedPanelId: nil)),
-            panels: [],
-            statusEntries: [],
-            logEntries: [],
-            progress: nil,
-            gitBranch: nil
-        )
+    private func makeSnapshot(version: Int, workspaceCount: Int = 1) -> AppSessionSnapshot {
+        let workspaces = (0..<workspaceCount).map { index in
+            SessionWorkspaceSnapshot(
+                processTitle: "Terminal \(index + 1)",
+                customTitle: "Restored \(index + 1)",
+                customColor: nil,
+                isPinned: index == 0,
+                currentDirectory: "/tmp",
+                focusedPanelId: nil,
+                layout: .pane(SessionPaneLayoutSnapshot(panelIds: [], selectedPanelId: nil)),
+                panels: [],
+                statusEntries: [],
+                logEntries: [],
+                progress: nil,
+                gitBranch: nil
+            )
+        }
 
         let tabManager = SessionTabManagerSnapshot(
-            selectedWorkspaceIndex: 0,
-            workspaces: [workspace]
+            selectedWorkspaceIndex: workspaces.isEmpty ? nil : 0,
+            workspaces: workspaces
         )
 
         let window = SessionWindowSnapshot(

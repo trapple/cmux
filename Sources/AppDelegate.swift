@@ -533,6 +533,16 @@ final class CmuxMainThreadTurnProfiler {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation {
+    enum SessionSnapshotSaveSource: Sendable {
+        case register
+        case autosave
+        case resignActive
+        case terminate
+        case restoreCompletion
+        case explicitUserAction
+        case sparkleRelaunch
+    }
+
     nonisolated(unsafe) static var shared: AppDelegate?
 
     private static let cachedIsRunningUnderXCTest = detectRunningUnderXCTest(ProcessInfo.processInfo.environment)
@@ -2971,6 +2981,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         isTerminatingApp: Bool
     ) -> Bool {
         !isTerminatingApp
+    }
+
+    nonisolated static func shouldAllowSessionSnapshotSave(
+        source: SessionSnapshotSaveSource,
+        currentWorkspaceCount: Int,
+        lastPersistedWorkspaceCount: Int?,
+        workspaceRemovalBudget: Int,
+        isTerminatingApp: Bool,
+        didPersistTerminalSnapshot: Bool,
+        currentWindowGraphIsAuthoritative: Bool
+    ) -> Bool {
+        true
     }
 
     nonisolated static func shouldSkipSessionSaveDuringRestore(
