@@ -3583,6 +3583,9 @@ class TerminalController {
                     found = true
                     return
                 }
+                if tabManager.tabs.count > 1 {
+                    AppDelegate.shared?.recordWorkspaceRemovalIntent(count: 1, reason: "socket.workspace.close")
+                }
                 tabManager.closeWorkspace(ws)
                 found = true
             }
@@ -4428,6 +4431,9 @@ class TerminalController {
                 for candidate in workspaces where candidate.id != workspace.id {
                     let existedBefore = tabManager.tabs.contains(where: { $0.id == candidate.id })
                     guard existedBefore else { continue }
+                    if tabManager.tabs.count > 1 {
+                        AppDelegate.shared?.recordWorkspaceRemovalIntent(count: 1, reason: "socket.workspace.closeRelated")
+                    }
                     tabManager.closeWorkspace(candidate)
                     if !tabManager.tabs.contains(where: { $0.id == candidate.id }) {
                         closed += 1
@@ -13591,6 +13597,9 @@ class TerminalController {
                 guard tabManager.canCloseWorkspace(tab) else {
                     result = "ERROR: \(workspaceCloseProtectedMessage())"
                     return
+                }
+                if tabManager.tabs.count > 1 {
+                    AppDelegate.shared?.recordWorkspaceRemovalIntent(count: 1, reason: "cli.closeWorkspace")
                 }
                 tabManager.closeTab(tab)
                 result = "OK"

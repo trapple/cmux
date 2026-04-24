@@ -543,6 +543,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         case sparkleRelaunch
     }
 
+    enum MainWindowCreationSource {
+        case explicitUserAction
+        case restore
+        case systemReopen
+        case transient
+    }
+
+    private final class SessionSaveCoordinator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var saveEpoch: UInt64 = 0
+
+        func currentEpoch() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return saveEpoch
+        }
+
+        func incrementEpoch() {
+            lock.lock()
+            saveEpoch &+= 1
+            lock.unlock()
+        }
+
+        func shouldDropStaleShallowSave(capturedEpoch: UInt64) -> Bool {
+            currentEpoch() != capturedEpoch
+        }
+    }
+
     nonisolated(unsafe) static var shared: AppDelegate?
 
     private static let cachedIsRunningUnderXCTest = detectRunningUnderXCTest(ProcessInfo.processInfo.environment)
@@ -800,6 +828,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         label: "com.cmuxterm.app.sessionPersistence",
         qos: .utility
     )
+    private let sessionSaveCoordinator = SessionSaveCoordinator()
+    private var lastPersistedWorkspaceCount: Int?
+    private var workspaceRemovalBudget = 0
+    private var didPersistTerminalSnapshot = false
+    private var currentWindowGraphIsAuthoritative = false
     private nonisolated static let launchServicesRegistrationQueue = DispatchQueue(
         label: "com.cmuxterm.app.launchServicesRegistration",
         qos: .utility
@@ -1327,7 +1360,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         isTerminatingApp = true
-        _ = saveSessionSnapshot(includeScrollback: true, removeWhenEmpty: false)
+        _ = saveSessionSnapshot(
+            includeScrollback: true,
+            removeWhenEmpty: false,
+            source: .terminate
+        )
 
         // Tagged DEV builds are ephemeral, skip quit confirmation entirely.
         if SocketControlSettings.isTaggedDevBuild() {
@@ -1369,6 +1406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             } else {
                 // Reset so that the next quit attempt can show the dialog again.
                 self.isTerminatingApp = false
+                self.didPersistTerminalSnapshot = false
             }
             NSApp.reply(toApplicationShouldTerminate: shouldQuit)
         }
@@ -1377,7 +1415,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminatingApp = true
-        _ = saveSessionSnapshot(includeScrollback: true, removeWhenEmpty: false)
+        _ = saveSessionSnapshot(
+            includeScrollback: true,
+            removeWhenEmpty: false,
+            source: .terminate
+        )
         stopSessionAutosaveTimer()
         TerminalController.shared.stop()
         VSCodeServeWebController.shared.stop()
@@ -1392,12 +1434,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationWillResignActive(_ notification: Notification) {
         guard !isTerminatingApp else { return }
         clearConfiguredShortcutChordState()
-        _ = saveSessionSnapshot(includeScrollback: false)
+        _ = saveSessionSnapshot(includeScrollback: false, source: .resignActive)
     }
 
     func persistSessionForUpdateRelaunch() {
         isTerminatingApp = true
-        _ = saveSessionSnapshot(includeScrollback: true, removeWhenEmpty: false)
+        _ = saveSessionSnapshot(
+            includeScrollback: true,
+            removeWhenEmpty: false,
+            source: .sparkleRelaunch
+        )
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard mainWindowContexts.isEmpty, !flag else { return true }
+        if reopenPreviousSession() {
+            return false
+        }
+        _ = createMainWindow(creationSource: .explicitUserAction)
+        return false
     }
 
     func configure(tabManager: TabManager, notificationStore: TerminalNotificationStore, sidebarState: SidebarState) {
@@ -2156,8 +2211,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         didPrepareStartupSessionSnapshot = true
         Self.removeLegacyPersistedWindowGeometry()
         SessionPersistenceStore.syncManualRestoreSnapshotCache()
-        guard SessionRestorePolicy.shouldAttemptRestore() else { return }
-        startupSessionSnapshot = SessionPersistenceStore.load()
+        let activeSnapshot = SessionPersistenceStore.load()
+        if let activeSnapshot {
+            lastPersistedWorkspaceCount = Self.workspaceCount(in: activeSnapshot)
+        }
+        guard SessionRestorePolicy.shouldAttemptRestore() else {
+            currentWindowGraphIsAuthoritative = true
+            return
+        }
+        let snapshot = activeSnapshot ?? SessionPersistenceStore.loadReopenSessionSnapshot()
+        startupSessionSnapshot = snapshot
+        if let snapshot, activeSnapshot == nil {
+            lastPersistedWorkspaceCount = Self.workspaceCount(in: snapshot)
+        }
     }
 
     private func persistedWindowGeometry(
@@ -2296,7 +2362,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     for windowSnapshot in additionalWindows {
-                        _ = self.createMainWindow(sessionWindowSnapshot: windowSnapshot)
+                        _ = self.createMainWindow(
+                            sessionWindowSnapshot: windowSnapshot,
+                            creationSource: .restore
+                        )
                     }
                     self.completeSessionRestoreOperation(isManualReopen: false)
                 }
@@ -2309,8 +2378,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private func completeSessionRestoreOperation(isManualReopen: Bool) {
         startupSessionSnapshot = nil
         isApplyingSessionRestore = false
+        currentWindowGraphIsAuthoritative = true
+        lastPersistedWorkspaceCount = liveRestorableWorkspaceCount()
+        workspaceRemovalBudget = 0
+        didPersistTerminalSnapshot = false
         if Self.shouldSaveSessionSnapshotOnRestoreCompletion(isManualReopen: isManualReopen) {
-            _ = saveSessionSnapshot(includeScrollback: false)
+            _ = saveSessionSnapshot(includeScrollback: false, source: .restoreCompletion)
         }
     }
 
@@ -2340,7 +2413,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             for windowSnapshot in snapshotWindows {
                 _ = createMainWindow(
                     sessionWindowSnapshot: windowSnapshot,
-                    shouldActivate: shouldActivate
+                    shouldActivate: shouldActivate,
+                    creationSource: .restore
                 )
             }
         } else {
@@ -2356,7 +2430,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 for windowSnapshot in snapshotWindows.dropFirst(existingContexts.count) {
                     _ = createMainWindow(
                         sessionWindowSnapshot: windowSnapshot,
-                        shouldActivate: shouldActivate
+                        shouldActivate: shouldActivate,
+                        creationSource: .restore
                     )
                 }
             }
@@ -2802,7 +2877,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isTerminatingApp = true
-                _ = self.saveSessionSnapshot(includeScrollback: true, removeWhenEmpty: false)
+                _ = self.saveSessionSnapshot(
+                    includeScrollback: true,
+                    removeWhenEmpty: false,
+                    source: .terminate
+                )
             }
         }
         lifecycleSnapshotObservers.append(powerOffObserver)
@@ -2815,9 +2894,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.isTerminatingApp {
-                    _ = self.saveSessionSnapshot(includeScrollback: true, removeWhenEmpty: false)
+                    _ = self.saveSessionSnapshot(
+                        includeScrollback: true,
+                        removeWhenEmpty: false,
+                        source: .terminate
+                    )
                 } else {
-                    _ = self.saveSessionSnapshot(includeScrollback: false)
+                    _ = self.saveSessionSnapshot(includeScrollback: false, source: .autosave)
                 }
             }
         }
@@ -2914,8 +2997,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private func saveSessionSnapshot(
         includeScrollback: Bool,
         removeWhenEmpty: Bool = false,
-        restorableAgentIndex: RestorableAgentSessionIndex? = nil
+        restorableAgentIndex: RestorableAgentSessionIndex? = nil,
+        source: SessionSnapshotSaveSource
     ) -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
         if Self.shouldSkipSessionSaveDuringRestore(
             isApplyingSessionRestore: isApplyingSessionRestore,
             includeScrollback: includeScrollback
@@ -2936,7 +3021,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             CmuxTypingTiming.logDuration(
                 path: "session.saveSnapshot",
                 startedAt: timingStart,
-                extra: "includeScrollback=\(includeScrollback ? 1 : 0) removeWhenEmpty=\(removeWhenEmpty ? 1 : 0) sync=\(writeSynchronously ? 1 : 0)"
+                extra: "includeScrollback=\(includeScrollback ? 1 : 0) removeWhenEmpty=\(removeWhenEmpty ? 1 : 0) sync=\(writeSynchronously ? 1 : 0) source=\(source)"
             )
         }
 #endif
@@ -2945,13 +3030,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             includeScrollback: includeScrollback,
             restorableAgentIndex: restorableAgentIndex
         ) else {
-            persistSessionSnapshot(
+            let saved = persistAllowedSessionSnapshot(
                 nil,
+                currentWorkspaceCount: 0,
+                includeScrollback: includeScrollback,
                 removeWhenEmpty: removeWhenEmpty,
                 persistedGeometryData: nil,
-                synchronously: writeSynchronously
+                synchronously: writeSynchronously,
+                source: source
             )
-            return false
+            return saved
         }
 
         let persistedGeometryData = snapshot.windows.first.flatMap { primaryWindow in
@@ -2964,13 +3052,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 #if DEBUG
         debugLogSessionSaveSnapshot(snapshot, includeScrollback: includeScrollback)
 #endif
-        persistSessionSnapshot(
+        return persistAllowedSessionSnapshot(
             snapshot,
+            currentWorkspaceCount: Self.workspaceCount(in: snapshot),
+            includeScrollback: includeScrollback,
             removeWhenEmpty: false,
             persistedGeometryData: persistedGeometryData,
-            synchronously: writeSynchronously
+            synchronously: writeSynchronously,
+            source: source
         )
-        return true
     }
 
     nonisolated static func shouldPersistSnapshotOnWindowUnregister(isTerminatingApp: Bool) -> Bool {
@@ -2992,7 +3082,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         didPersistTerminalSnapshot: Bool,
         currentWindowGraphIsAuthoritative: Bool
     ) -> Bool {
-        true
+        switch source {
+        case .register, .resignActive:
+            return false
+        case .autosave, .terminate, .restoreCompletion, .explicitUserAction, .sparkleRelaunch:
+            break
+        }
+
+        if didPersistTerminalSnapshot {
+            switch source {
+            case .terminate, .sparkleRelaunch:
+                return false
+            case .register, .autosave, .resignActive, .restoreCompletion, .explicitUserAction:
+                break
+            }
+        }
+
+        if !currentWindowGraphIsAuthoritative, lastPersistedWorkspaceCount != nil {
+            switch source {
+            case .explicitUserAction, .restoreCompletion:
+                break
+            case .register, .autosave, .resignActive, .terminate, .sparkleRelaunch:
+                return false
+            }
+        }
+
+        let previousWorkspaceCount = lastPersistedWorkspaceCount ?? currentWorkspaceCount
+        let reduction = max(0, previousWorkspaceCount - currentWorkspaceCount)
+        let removalBudget = max(0, workspaceRemovalBudget)
+
+        switch source {
+        case .autosave:
+            return isTerminatingApp || reduction <= removalBudget
+        case .terminate, .sparkleRelaunch, .restoreCompletion, .explicitUserAction:
+            return true
+        case .register, .resignActive:
+            return false
+        }
     }
 
     nonisolated static func shouldSkipSessionSaveDuringRestore(
@@ -3102,18 +3228,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 #if DEBUG
         let saveStart = ProcessInfo.processInfo.systemUptime
 #endif
-        _ = saveSessionSnapshot(
+        let saved = saveSessionSnapshot(
             includeScrollback: false,
-            restorableAgentIndex: restorableAgentIndex
+            restorableAgentIndex: restorableAgentIndex,
+            source: .autosave
         )
 #if DEBUG
         saveMs = (ProcessInfo.processInfo.systemUptime - saveStart) * 1000.0
 #endif
-        updateSessionAutosaveSaveState(
-            includeScrollback: false,
-            persistedAt: now,
-            fingerprint: autosaveFingerprint
-        )
+        if saved {
+            updateSessionAutosaveSaveState(
+                includeScrollback: false,
+                persistedAt: now,
+                fingerprint: autosaveFingerprint
+            )
+        }
     }
 
     fileprivate func recordTypingActivity() {
@@ -3157,6 +3286,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         lastSessionAutosavePersistedAt = persistedAt
     }
 
+    private func persistAllowedSessionSnapshot(
+        _ snapshot: AppSessionSnapshot?,
+        currentWorkspaceCount: Int,
+        includeScrollback: Bool,
+        removeWhenEmpty: Bool,
+        persistedGeometryData: Data?,
+        synchronously: Bool,
+        source: SessionSnapshotSaveSource
+    ) -> Bool {
+        guard Self.shouldAllowSessionSnapshotSave(
+            source: source,
+            currentWorkspaceCount: currentWorkspaceCount,
+            lastPersistedWorkspaceCount: lastPersistedWorkspaceCount,
+            workspaceRemovalBudget: workspaceRemovalBudget,
+            isTerminatingApp: isTerminatingApp,
+            didPersistTerminalSnapshot: didPersistTerminalSnapshot,
+            currentWindowGraphIsAuthoritative: currentWindowGraphIsAuthoritative
+        ) else {
+#if DEBUG
+            cmuxDebugLog(
+                "session.save.skipped reason=policy source=\(source) " +
+                    "workspaces=\(currentWorkspaceCount) last=\(lastPersistedWorkspaceCount.map(String.init) ?? "nil") " +
+                    "budget=\(workspaceRemovalBudget) authoritative=\(currentWindowGraphIsAuthoritative ? 1 : 0) " +
+                    "terminalPersisted=\(didPersistTerminalSnapshot ? 1 : 0) includeScrollback=\(includeScrollback ? 1 : 0)"
+            )
+#endif
+            return false
+        }
+
+        let saved = persistSessionSnapshot(
+            snapshot,
+            removeWhenEmpty: removeWhenEmpty,
+            persistedGeometryData: persistedGeometryData,
+            synchronously: synchronously
+        )
+        guard saved else { return false }
+
+        if snapshot != nil {
+            recordSessionSnapshotPersisted(
+                source: source,
+                workspaceCount: currentWorkspaceCount
+            )
+        } else if removeWhenEmpty {
+            lastPersistedWorkspaceCount = nil
+            workspaceRemovalBudget = 0
+        }
+        return true
+    }
+
+    private func recordSessionSnapshotPersisted(
+        source: SessionSnapshotSaveSource,
+        workspaceCount: Int
+    ) {
+        let hadPersistedWorkspaceCount = lastPersistedWorkspaceCount != nil
+        lastPersistedWorkspaceCount = workspaceCount
+        workspaceRemovalBudget = 0
+        switch source {
+        case .terminate, .sparkleRelaunch:
+            didPersistTerminalSnapshot = true
+            sessionSaveCoordinator.incrementEpoch()
+        case .restoreCompletion, .explicitUserAction:
+            currentWindowGraphIsAuthoritative = true
+        case .autosave:
+            if !hadPersistedWorkspaceCount {
+                currentWindowGraphIsAuthoritative = true
+            }
+        case .register, .resignActive:
+            break
+        }
+    }
+
+    func recordWorkspaceRemovalIntent(count: Int, reason: String) {
+        guard count > 0 else { return }
+        workspaceRemovalBudget += count
+#if DEBUG
+        cmuxDebugLog(
+            "session.workspaceRemovalIntent count=\(count) budget=\(workspaceRemovalBudget) reason=\(reason)"
+        )
+#endif
+    }
+
     private nonisolated static func hashFrame(_ frame: NSRect, into hasher: inout Hasher) {
         let standardized = frame.standardized
         let quantized = [
@@ -3173,28 +3383,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         removeWhenEmpty: Bool,
         persistedGeometryData: Data?,
         synchronously: Bool
-    ) {
-        guard snapshot != nil || removeWhenEmpty || persistedGeometryData != nil else { return }
+    ) -> Bool {
+        guard snapshot != nil || removeWhenEmpty || persistedGeometryData != nil else { return false }
 
-        let writeBlock = {
+        let capturedEpoch = sessionSaveCoordinator.currentEpoch()
+        let saveCoordinator = sessionSaveCoordinator
+        let writeBlock: @Sendable () -> Bool = {
+            if !synchronously,
+               saveCoordinator.shouldDropStaleShallowSave(capturedEpoch: capturedEpoch) {
+                return false
+            }
             Self.removeLegacyPersistedWindowGeometry()
             if let persistedGeometryData {
                 UserDefaults.standard.set(
                     persistedGeometryData,
                     forKey: Self.persistedWindowGeometryDefaultsKey
-                )
+            )
             }
             if let snapshot {
-                _ = SessionPersistenceStore.save(snapshot)
+                return SessionPersistenceStore.save(snapshot)
             } else if removeWhenEmpty {
                 SessionPersistenceStore.removeSnapshot()
+                return true
             }
+            return true
         }
 
         if synchronously {
-            writeBlock()
+            return writeBlock()
         } else {
-            sessionPersistenceQueue.async(execute: writeBlock)
+            sessionPersistenceQueue.async {
+                _ = writeBlock()
+            }
+            return true
         }
     }
 
@@ -3209,6 +3430,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             }
             return lhs.windowId.uuidString < rhs.windowId.uuidString
         }
+    }
+
+    private nonisolated static func workspaceCount(in snapshot: AppSessionSnapshot) -> Int {
+        snapshot.windows.reduce(0) { total, window in
+            total + window.tabManager.workspaces.count
+        }
+    }
+
+    private func liveRestorableWorkspaceCount() -> Int {
+        sortedMainWindowContextsForSessionSnapshot()
+            .prefix(SessionPersistencePolicy.maxWindowsPerSnapshot)
+            .reduce(0) { total, context in
+                let snapshot = context.tabManager.sessionSnapshot(
+                    includeScrollback: false,
+                    restorableAgentIndex: .empty
+                )
+                return total + snapshot.workspaces.count
+            }
     }
 
     private func buildSessionSnapshot(
@@ -3360,7 +3599,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         attemptStartupSessionRestoreIfNeeded(primaryWindow: window)
         if !isTerminatingApp {
-            _ = saveSessionSnapshot(includeScrollback: false)
+            _ = saveSessionSnapshot(includeScrollback: false, source: .register)
         }
     }
 
@@ -3485,7 +3724,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     @discardableResult
     func moveWorkspaceToNewWindow(workspaceId: UUID, focus: Bool = true) -> UUID? {
-        let windowId = createMainWindow()
+        let windowId = createMainWindow(creationSource: .transient)
         guard let destinationManager = tabManagerFor(windowId: windowId) else { return nil }
         let bootstrapWorkspaceId = destinationManager.tabs.first?.id
 
@@ -5726,10 +5965,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func createMainWindow(
         initialWorkingDirectory: String? = nil,
         sessionWindowSnapshot: SessionWindowSnapshot? = nil,
-        shouldActivate: Bool = true
+        shouldActivate: Bool = true,
+        creationSource: MainWindowCreationSource = .explicitUserAction
     ) -> UUID {
         let windowId = UUID()
-        let tabManager = TabManager(initialWorkingDirectory: initialWorkingDirectory)
+        let tabManager = TabManager(
+            initialWorkingDirectory: initialWorkingDirectory,
+            createBootstrapWorkspace: creationSource != .restore
+        )
         if let tabManagerSnapshot = sessionWindowSnapshot?.tabManager {
             tabManager.restoreSessionSnapshot(tabManagerSnapshot)
         }
@@ -5879,6 +6122,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                     "applied={\(debugNSRectDescription(window.frame))}"
             )
 #endif
+        }
+        switch creationSource {
+        case .explicitUserAction:
+            currentWindowGraphIsAuthoritative = true
+            _ = saveSessionSnapshot(includeScrollback: false, source: .explicitUserAction)
+        case .systemReopen:
+            currentWindowGraphIsAuthoritative = false
+        case .restore, .transient:
+            break
         }
         return windowId
     }
@@ -11749,11 +12001,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // in applicationShouldTerminate/applicationWillTerminate. Saving again here would
         // overwrite it as windows tear down one-by-one, dropping closed windows and replay.
         if Self.shouldPersistSnapshotOnWindowUnregister(isTerminatingApp: isTerminatingApp) {
+            if mainWindowContexts.isEmpty {
+                currentWindowGraphIsAuthoritative = false
+            } else {
+                recordWorkspaceRemovalIntent(
+                    count: removed.tabManager.tabs.count,
+                    reason: "windowClose"
+                )
+            }
             _ = saveSessionSnapshot(
                 includeScrollback: false,
-                removeWhenEmpty: Self.shouldRemoveSnapshotWhenNoWindowsRemainOnWindowUnregister(
-                    isTerminatingApp: isTerminatingApp
-                )
+                removeWhenEmpty: false,
+                source: .autosave
             )
         }
     }

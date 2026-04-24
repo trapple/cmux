@@ -1059,8 +1059,10 @@ class TabManager: ObservableObject {
     private var uiTestCancellables = Set<AnyCancellable>()
 #endif
 
-    init(initialWorkingDirectory: String? = nil) {
-        addWorkspace(workingDirectory: initialWorkingDirectory)
+    init(initialWorkingDirectory: String? = nil, createBootstrapWorkspace: Bool = true) {
+        if createBootstrapWorkspace {
+            addWorkspace(workingDirectory: initialWorkingDirectory)
+        }
         observers.append(NotificationCenter.default.addObserver(
             forName: .ghosttyDidSetTitle,
             object: nil,
@@ -4174,6 +4176,9 @@ class TabManager: ObservableObject {
     func closeCurrentWorkspace() {
         guard let selectedId = selectedTabId,
               let workspace = tabs.first(where: { $0.id == selectedId }) else { return }
+        if tabs.count > 1 {
+            AppDelegate.shared?.recordWorkspaceRemovalIntent(count: 1, reason: "closeCurrentWorkspace")
+        }
         closeWorkspace(workspace)
     }
 
@@ -4465,6 +4470,7 @@ class TabManager: ObservableObject {
                 AppDelegate.shared?.closeMainWindowContainingTabId(workspace.id)
             }
         } else {
+            AppDelegate.shared?.recordWorkspaceRemovalIntent(count: 1, reason: "closeWorkspace")
             closeWorkspace(workspace)
         }
     }
@@ -4634,6 +4640,7 @@ class TabManager: ObservableObject {
                     closeRuntimeSurface(tabId: tabId, surfaceId: surfaceId)
                 }
             } else {
+                AppDelegate.shared?.recordWorkspaceRemovalIntent(count: 1, reason: "childExited")
                 closeWorkspace(tab)
             }
             return

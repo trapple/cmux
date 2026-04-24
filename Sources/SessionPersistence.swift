@@ -419,7 +419,6 @@ enum SessionPersistenceStore {
     static func syncManualRestoreSnapshotCache() {
         guard let fileURL = manualRestoreSnapshotFileURL() else { return }
         guard let snapshot = load() else {
-            removeSnapshot(fileURL: fileURL)
             return
         }
         _ = save(snapshot, fileURL: fileURL)
